@@ -31,7 +31,19 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Restore Android dependencies
         run: |
-          sdkmanager 'platforms;android-35' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            tools="$RUNNER_TEMP/android-command-line-tools.zip"
+            curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$tools"
+            unzip -q "$tools" -d "$RUNNER_TEMP/android-tools"
+            manager="$RUNNER_TEMP/android-tools/cmdline-tools/bin/sdkmanager"
+          fi
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          printf 'y\n%.0s' {1..100} | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          "$manager" --sdk_root="$sdk" 'platforms;android-35' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
           scripts/restore-android-deps.sh
           flutter pub get --enforce-lockfile
       - name: Analyze and test
