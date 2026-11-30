@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">VoiceType uses this to type your dictated text into the text box of the app you were using, for example WhatsApp. It does not read your screen or store anything.</string>
+</resources>
