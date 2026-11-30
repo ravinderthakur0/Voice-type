@@ -488,7 +488,9 @@ class NativeBubbleService : Service() {
                     // Dart heartbeats ~every second while recording /
                     // processing. Silence means Dart is dead — the session
                     // is gone, so the bubble must not stay red.
-                    if (heartbeatAge > HEARTBEAT_TIMEOUT_MS) resetToIdle()
+                    val proofreadingTranscript = state == "processing" &&
+                        NativeBridge.voiceWork && LocalCorrection.busy
+                    if (!proofreadingTranscript && heartbeatAge > HEARTBEAT_TIMEOUT_MS) resetToIdle()
                 }
             }
             // Keep the revival alarm armed while the bubble is on.
