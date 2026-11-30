@@ -1,46 +1,29 @@
-# VoiceType
+# VoiceType V7 for Android
 
-Floating-mic offline speech-to-text for Android. Press the floating mic, speak, get text pasted into whatever app you are in. No cloud, no API key — Whisper runs on the phone.
+VoiceType combines offline Whisper dictation, automatic text shortcuts, and optional on-device proofreading. It works alongside the keyboard already installed on the phone.
 
-Version 6.0.0 — bubble-only changes over v5. Transcription, Whisper model, grammar cleanup, live text and saved recordings are unchanged from v5.
+## Set up
 
-## What v6 fixes (bubble only)
+1. Install the ARM64 APK. V7 installs alongside V6 with its own app data. Keep V6 to retain access to its recordings, transcripts and settings. Turn off its floating mic if you see two bubbles.
+2. Open **Models** to download a Whisper model for dictation and the 1.12 GB Qwen proofreading model if you want AI correction.
+3. Enable VoiceType Accessibility and the floating mic. Tap the mic to start or stop dictation. Long-press it to proofread the selection or focused field, and long-press again to cancel.
+4. Open **Shortcuts** to add abbreviations and turn on automatic expansion. A space or newline expands a shortcut by default. The menu contains delimiter and JSON backup options.
 
-- **No main-app flash:** the bubble talks to a shared background FlutterEngine, so tapping it never opens the main app. You stay in WhatsApp / Notes / Messages.
-- **Paste in any app:** paste is retried against every editable field on screen, not just WhatsApp. Password / secure fields are skipped by Android design — those fall back to clipboard + notification.
-- **Bubble stays after done:** the bubble service is re-asserted after every stop/delivery. It only goes away when you turn the bubble off or drag it to the close target.
-- **Size / transparency sliders work live:** size, opacity and colour are applied immediately via `WindowManager.updateViewLayout`, no service restart.
-- **Close target:** 42 dp dark translucent circle with a white X, like Facebook Messenger. Fades in only while dragging.
-- **Processing indicator:** on stop, the timer freezes instantly and the bubble turns amber with a rotating wheel. No counting seconds while processing, no text on the bubble. Recording = red mic + mm:ss. Idle = teal mic.
+Accessibility insertion requires an editable field exposed by Android. Password fields and fields marked sensitive are excluded. If the original dictation field changes, VoiceType retains the transcript and attempts to copy it. For proofreading, select smaller passages when a field is too large.
 
-## Install
+## Reproduce the ARM64 build
 
-The APK is **not** in this repo (GitHub uploads here are text-only). Install `VoiceType-v6.apk` from the release / chat where it was delivered, over v5 — the downloaded Whisper model stays.
-
-Open the app once and check Permissions 8/8, Bubble health "Alive" + "Background engine: running".
-
-## Build from source
-
-Flutter 3.50.1, JDK 17, Android SDK. See `BUILD_NOTES.md` for the full v1–v6 history, root causes and limits.
+Use Flutter 3.50.1, JDK 17, Android SDK 35 and 36, build-tools 36.0.0, NDK 28.2.13676358, and CMake 3.22.1.
 
 ```bash
-./build-v6.sh
+scripts/restore-android-deps.sh
+flutter pub get --enforce-lockfile
+flutter analyze --no-fatal-infos
+flutter test
+flutter build apk --release --target-platform android-arm64
+(cd android && ./gradlew :app:testReleaseUnitTest -Ptarget-platform=android-arm64)
 ```
 
-## What is NOT in this repo
+The restoration script verifies the original transcribe_cpp 0.1.4 archive and restores only its missing native and VAD assets. The vendored Dart language patch stays in place. The offline proofreading runtime is pinned llama.cpp with a separate, checksum-verified model download. See [the Qwen model card](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) for its license and model details.
 
-This repo is the text source only, because the upload path used for it accepts UTF-8 files only:
-
-- **Whisper engine binaries** — `packages/transcribe_cpp/android/src/main/jniLibs/*.so` (13 MB) and `packages/transcribe_cpp/assets/silero_vad.bin` are not here. They ship in the `transcribe_cpp` 0.1.4 package on pub.dev. The build will fail with "the Android engine is missing" until those files are present — copy them from the pub.dev package cache or from a local build that has them.
-- **Launcher icons** — `android/app/src/main/res/mipmap-*/ic_launcher.png` are not here. Flutter regenerates them from the app icon, or copy them from a local checkout.
-- **APK** — see Install above.
-- **Build outputs** — `build/`, `.dart_tool/`, `.gradle/`, `.cxx/`, `local.properties`.
-
-The vendored `packages/transcribe_cpp` is the pub.dev 0.1.4 package plus a Dart-only patch that wires a Whisper language hint through (`PATCHES.md` in that folder). No native code was changed in the patch.
-
-## Project layout
-
-- `lib/main.dart` — Flutter UI, recording state machine, permissions checklist, bubble settings
-- `android/app/src/main/kotlin/com/voicetype/voicetype/` — `MainActivity.kt`, `NativeBubbleService.kt` (bubble, background engine, processing wheel), `RecordingService.kt`, `PasteAccessibilityService.kt`, `BootReceiver.kt`
-- `packages/transcribe_cpp/` — local fork of the Whisper plugin (see `PATCHES.md`)
-- `BUILD_NOTES.md` — per-version notes, root causes, fixes and limits
+The APK uses a local debug signing key for sideloading. Android requires matching signing certificates to update an existing installation. See [BUILD_NOTES.md](BUILD_NOTES.md) for the V6 history.

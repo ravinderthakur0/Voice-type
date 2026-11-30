@@ -1,0 +1,56 @@
+name: VoiceType V7 Android
+
+on:
+  push:
+    branches: [voicetype-v7]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BOT: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  android:
+    if: github.ref == 'refs/heads/voicetype-v7'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Flutter
+        run: |
+          archive="$RUNNER_TEMP/flutter.tar.xz"
+          curl -fsSL --retry 3 https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz -o "$archive"
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $archive" | sha256sum -c
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Restore Android dependencies
+        run: |
+          sdkmanager 'platforms;android-35' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          scripts/restore-android-deps.sh
+          flutter pub get --enforce-lockfile
+      - name: Analyze and test
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build apk --config-only --target-platform android-arm64
+          (cd android && ./gradlew :app:testReleaseUnitTest -Ptarget-platform=android-arm64)
+      - name: Build ARM64 APK
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Package APK
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk VoiceType-V7-arm64.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify VoiceType-V7-arm64.apk
+          sha256sum VoiceType-V7-arm64.apk > VoiceType-V7-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceType-V7-arm64
+          path: |
+            VoiceType-V7-arm64.apk
+            VoiceType-V7-arm64.apk.sha256
+          if-no-files-found: error

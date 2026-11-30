@@ -145,7 +145,7 @@ class NativeBubbleService : Service() {
         /** v5: after this long with no Dart heartbeat, the bubble is lying. */
         private const val STUCK_STARTING_MS = 90_000L
         private const val HEARTBEAT_TIMEOUT_MS = 45_000L
-        private const val PENDING_STALE_MS = 30 * 60 * 1000L
+        private const val PENDING_STALE_MS = 30_000L
         private const val WATCHDOG_ALARM_MS = 15 * 60 * 1000L
 
         @Volatile
@@ -184,7 +184,7 @@ class NativeBubbleService : Service() {
         }
 
         /** Returns the pending action and clears it, or null. v5: stale
-         * actions (> 30 min old) are discarded, not fired. */
+         * actions (> 30 seconds old) are discarded, not fired. */
         fun takePendingAction(context: Context): String? {
             val prefs = bubblePrefs(context)
             val action = prefs.getString(KEY_PENDING, null) ?: return null
@@ -237,13 +237,18 @@ class NativeBubbleService : Service() {
             try {
                 val cache = FlutterEngineCache.getInstance()
                 if (cache.get(ENGINE_ID) != null) return true
-                val engine = FlutterEngine(context.applicationContext)
+                val app = context.applicationContext
+                val engine = FlutterEngine(app)
+                NativeBridge.channel(engine).setMethodCallHandler { call, result ->
+                    if (!NativeBridge.handle(app, call, result)) result.notImplemented()
+                }
+                cache.put(ENGINE_ID, engine)
                 engine.dartExecutor.executeDartEntrypoint(
                     DartExecutor.DartEntrypoint.createDefault(),
                 )
-                cache.put(ENGINE_ID, engine)
                 return true
             } catch (_: Exception) {
+                FlutterEngineCache.getInstance().remove(ENGINE_ID)
                 return false
             }
         }
@@ -712,7 +717,10 @@ class NativeBubbleService : Service() {
                 x = dp(startX)
                 y = dp(startY)
             }
-            root.setOnTouchListener(BubbleTouchListener())
+            root.contentDescription = "VoiceType microphone. Long press to proofread."
+        root.setOnClickListener { handleTap() }
+        root.setOnLongClickListener { handleCorrection(); true }
+        root.setOnTouchListener(BubbleTouchListener())
             wm.addView(root, bubbleParams)
 
             // v6: close target, Messenger-style — small (42dp) CIRCLE,
@@ -927,8 +935,18 @@ class NativeBubbleService : Service() {
                         } catch (_: Exception) {
                             try { closeView?.visibility = View.GONE } catch (_: Exception) { }
                         }
-                        if (!moved && SystemClock.uptimeMillis() - downTime < 500) {
-                            handleTap()
+                        if (event.action == MotionEvent.ACTION_CANCEL) {
+                            params.x = startParamX
+                            params.y = startParamY
+                            windowManager?.updateViewLayout(v, params)
+                            return true
+                        }
+                        if (!moved) {
+                            params.x = startParamX
+                            params.y = startParamY
+                            windowManager?.updateViewLayout(v, params)
+                            if (SystemClock.uptimeMillis() - downTime < 500) handleTap()
+                            else handleCorrection()
                         } else if (isOverClose(event.rawX, event.rawY)) {
                             closeBubble()
                         } else {
@@ -975,6 +993,7 @@ class NativeBubbleService : Service() {
             val state = getState(this)
             if (state == "recording" || state == "starting" || state == "processing") {
                 setPendingAction(this, "stop")
+                invokeBubbleAction(this, "stop")
                 try { RecordingService.stop(this) } catch (_: Exception) { }
             }
             stopRequested = true
@@ -992,6 +1011,20 @@ class NativeBubbleService : Service() {
      * v5: fully guarded — a tap must never throw, and a tap while a stop
      * is already in flight is ignored instead of queueing a bogus start.
      */
+    private fun handleCorrection() {
+        if (NativeBridge.voiceWork) {
+            LocalCorrection.cancel()
+            return
+        }
+        if (getState(this) in setOf("recording", "starting", "stopping", "processing") && !LocalCorrection.busy) return
+        applyState("processing", fromDart = false)
+        LocalCorrection.correctFocused(this) { applyState(getState(this), fromDart = false) }
+    }
+
+    private fun voiceEnabled(): Boolean =
+        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+            .getBoolean("flutter.voiceEnabled", true)
+
     private fun handleTap() {
         try {
             val state = getState(this)
@@ -1000,6 +1033,7 @@ class NativeBubbleService : Service() {
             // bubble stuck on "starting".)
             if (state == "processing" || state == "stopping") return
             val wantStop = state == "recording" || state == "starting"
+            if (!wantStop && (LocalCorrection.busy || NativeBridge.voiceWork || !voiceEnabled())) return
             val action = if (wantStop) "stop" else "start"
             // 1) Visible feedback NOW, before anything else.
             if (wantStop) {
@@ -1009,16 +1043,12 @@ class NativeBubbleService : Service() {
                 elapsedSeconds = 0
                 setState(this, "starting")
                 applyState("starting", fromDart = false)
-                // v5: hard-bound mic check before starting the mic service.
                 if (!RecordingService.hasMicPermission(this)) {
                     showMicMissingNotification()
                     resetToIdle()
-                } else if (!RecordingService.start(this)) {
-                    // Service would not start (e.g. background-start ban):
-                    // reset the bubble; the pending action below still
-                    // lets Dart try again when the app opens.
-                    resetToIdle()
+                    return
                 }
+                PasteAccessibilityService.captureDictationTarget()
             }
             // 2) Store the action so it survives even if the launch below fails.
             setPendingAction(this, action)

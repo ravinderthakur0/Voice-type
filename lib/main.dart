@@ -38,6 +38,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'writing_tools.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -176,6 +178,10 @@ class VoiceTypeApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
         useMaterial3: true,
       ),
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal, brightness: Brightness.dark),
+        useMaterial3: true,
+      ),
       home: const HomePage(),
     );
   }
@@ -215,8 +221,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   double _levelProb = 0;
   bool _hearing = false;
   DateTime _lastLevelUi = DateTime.fromMillisecondsSinceEpoch(0);
-  String _lastLiveFragment = '';
-  bool _grammarOn = true;
+  bool _grammarOn = false;
+  bool _proofreadVoice = false;
+  bool _voiceEnabled = true;
+  bool _starting = false;
+  bool _stopAfterStart = false;
+  bool _loadingWhisper = false;
+  bool _stopping = false;
+  bool _consumingBubbleAction = false;
+  bool _bubbleRecording = false;
+  final _modelsSection = GlobalKey();
+  final _settingsSection = GlobalKey();
+  final _whisperDownloads = <ModelId, CancelToken>{};
+  Timer? _whisperProgressTimer;
   String? _cacheDir;
   String? _lastRecordingPath;
   String _lastDeliveredText = '';
@@ -246,7 +263,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _pendingOverlayGrant = false;
   bool _fixAllActive = false;
   final Set<String> _fixAllAttempted = {};
-  bool _samsungSleepDone = false;
   // v5: always-save transcripts — every finished transcription is written
   // to local storage BEFORE paste/clipboard, so no path can lose it.
   String? _filesDir;
@@ -265,8 +281,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// "micPermissionResult" is the v5 mic-dialog outcome.
   Future<void> _handleNativeCall(MethodCall call) async {
     if (call.method == 'bubbleAction') {
-      final action = (call.arguments as Map?)?['action'] as String?;
-      if (action != null) await _handleBubbleAction(action);
+      await _consumePendingBubbleAction();
     } else if (call.method == 'micPermissionResult') {
       // v5: the mic dialog closed — refresh the checklist right away,
       // and continue a "Fix all" pass if one is running.
@@ -278,6 +293,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _whisperProgressTimer?.cancel();
     _session?.dispose();
     super.dispose();
   }
@@ -310,7 +326,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _bubbleColor = prefs.getInt(_bubbleColorKey) ?? _bubbleColours.first.$2;
     _activeModelId = prefs.getString(_modelPrefKey) ?? _defaultModelId;
     _languageCode = prefs.getString(_languagePrefKey) ?? _defaultLanguage;
-    _grammarOn = prefs.getBool(_grammarPrefKey) ?? true;
+    _grammarOn = prefs.getBool(_grammarPrefKey) ?? false;
+    _proofreadVoice = prefs.getBool('proofreadVoice') ?? false;
+    _voiceEnabled = prefs.getBool('voiceEnabled') ?? true;
     _refreshA11y();
     _refreshHealth();
     await _refreshPermissions();
@@ -363,8 +381,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// granted in Settings flips to green the moment the user comes back.
   /// Never throws: an unreadable item just shows as missing.
   Future<void> _refreshPermissions() async {
-    final prefs = await SharedPreferences.getInstance();
-    _samsungSleepDone = prefs.getBool('samsungSleepDone') ?? false;
     final mic = await _nativeBool('hasMicPermission');
     final overlay = await _nativeBool('hasOverlayPermission');
     final notif = await _nativeBool('hasNotificationPermission');
@@ -440,23 +456,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             },
           ),
           _PermItem(
-            id: 'samsung',
-            title: 'Samsung: Never sleeping apps',
-            detail:
-                'Settings > Battery > Background usage limits > Never sleeping apps > add VoiceType.',
-            granted: _samsungSleepDone,
-            fix: () async {
-              try {
-                await _nativeChannel.invokeMethod(
-                  'openSamsungBatterySettings',
-                );
-              } catch (_) {}
-            },
-          ),
-          _PermItem(
             id: 'accessibility',
-            title: 'Paste into other apps',
-            detail: 'Lets VoiceType type the text into WhatsApp for you.',
+            title: 'Accessibility',
+            detail: 'Enables inserting dictation, expanding shortcuts and proofreading in supported text fields.',
             granted: a11y,
             fix: () async {
               try {
@@ -613,11 +615,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final file = File('$dir/voicetype_transcripts.json');
       var all = <_SavedTranscript>[entry, ..._savedTranscripts];
       if (all.length > 50) all = all.sublist(0, 50);
-      await file.writeAsString(
-        jsonEncode(all.map((e) => e.toJson()).toList()),
-      );
+      await _writeTranscripts(file, all);
       if (mounted) setState(() => _savedTranscripts = all);
     } catch (_) {}
+  }
+
+  Future<void> _writeTranscripts(File destination, List<_SavedTranscript> entries) async {
+    final pending = File('${destination.path}.tmp');
+    await pending.writeAsString(jsonEncode(entries.map((entry) => entry.toJson()).toList()), flush: true);
+    await pending.rename(destination.path);
   }
 
   /// The paste landed after the save — mark the newest entry as pasted.
@@ -634,8 +640,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         pasted: true,
       );
       final all = <_SavedTranscript>[updated, ..._savedTranscripts.skip(1)];
-      await File('$dir/voicetype_transcripts.json')
-          .writeAsString(jsonEncode(all.map((e) => e.toJson()).toList()));
+      await _writeTranscripts(File('$dir/voicetype_transcripts.json'), all);
       if (mounted) setState(() => _savedTranscripts = all);
     } catch (_) {}
   }
@@ -717,7 +722,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _handleBubbleAction(String action) async {
     if (action == 'stop') {
       if (_recording) {
-        await _stopRecording(fromBubble: true);
+        await _stopRecording();
       } else {
         // Reconcile: the native bubble thinks something is recording but
         // Dart is idle (failed start, bubble closed mid-recording, or a
@@ -732,6 +737,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     // action == 'start'
     if (_recording) return;
+    if (!_voiceEnabled) {
+      await _nativeChannel.invokeMethod('clearDictationTarget');
+      await _syncBubbleState();
+      return;
+    }
     if (_appState == _AppState.processing || _replaying) {
       // Cannot start now — push the true state so the bubble does not
       // stay stuck on "starting" (it already turned red on the tap).
@@ -739,13 +749,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     if (!_modelReady || _session == null) {
-      // Model still loading: keep the action stored so it is consumed
-      // once the session is ready (see _consumePendingBubbleAction).
+      await _nativeChannel.invokeMethod('clearDictationTarget');
+      await _syncBubbleState();
       try {
-        await _nativeChannel.invokeMethod(
-          'setPendingBubbleAction',
-          {'action': 'start'},
-        );
+        await _nativeChannel.invokeMethod('showNotification', {
+          'title': 'VoiceType needs a Whisper model',
+          'body': 'Open Models to download or select a speech model.',
+        });
       } catch (_) {}
       return;
     }
@@ -784,15 +794,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// Consumes a stored bubble tap action, if any. Safe to call on resume:
   /// the action is cleared when taken, so it can never fire twice.
   Future<void> _consumePendingBubbleAction() async {
-    if (!_modelReady) return;
+    if (_consumingBubbleAction) return;
+    _consumingBubbleAction = true;
     try {
-      final action = await _nativeChannel.invokeMethod<String>(
-        'takePendingBubbleAction',
-      );
-      if (action == 'start' || action == 'stop') {
-        await _handleBubbleAction(action!);
+      while (mounted) {
+        final pending = await _nativeChannel.invokeMethod<String>('getPendingBubbleAction');
+        if (pending == null || (pending == 'start' && _models == null)) return;
+        final action = await _nativeChannel.invokeMethod<String>('takePendingBubbleAction');
+        if (action == 'start' || action == 'stop') {
+          await _handleBubbleAction(action!);
+        }
       }
-    } catch (_) {}
+    } catch (_) {
+      await _syncBubbleState();
+    } finally {
+      _consumingBubbleAction = false;
+    }
   }
 
   // ---- v3: live text + live level ----------------------------------------
@@ -800,16 +817,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _onLiveText() {
     if (!mounted || _session == null) return;
     final live = _session!.text.value;
-    final settled = _grammarOn ? cleanupGrammar(live.settled) : live.settled;
+    final settled = _grammarOn && !_proofreadVoice
+        ? cleanupGrammar(live.settled)
+        : live.settled;
     final interim = live.interim;
     final full = interim.isEmpty
         ? settled
         : settled.isEmpty
         ? interim
         : '$settled $interim';
-    _lastLiveFragment = full.length > 80
-        ? full.substring(full.length - 80)
-        : full;
     setState(() {
       _text = full;
       _interimText = interim;
@@ -851,7 +867,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _nativeChannel.invokeMethod('updateRecordingNotification', {
         'state': _appState.name,
         'elapsedSeconds': _elapsedSeconds,
-        'fragment': _lastLiveFragment,
       });
     } catch (_) {}
   }
@@ -913,30 +928,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
       });
       _modelStatuses = models.installed.value;
-      await _openSession(ModelId(_activeModelId), downloadIfNeeded: true);
+      final active = ModelId(_activeModelId);
+      if (_modelStatuses[active] == ModelStatus.installed) {
+        await _openSession(active);
+      } else if (mounted) {
+        setState(() => _status = 'Download a Whisper model in Models to start dictation.');
+      }
     } catch (e) {
       _fail('Could not set up Whisper. Check your connection and reopen the app.\n$e');
     }
   }
 
   /// Loads [id] (downloading it first if needed) and opens a session on it.
-  Future<void> _openSession(ModelId id, {bool downloadIfNeeded = false}) async {
+  Future<void> _openSession(ModelId id) async {
     final models = _models;
-    if (models == null) return;
+    if (models == null || _loadingWhisper || _recording || _starting || _stopping || _replaying) return;
+    _loadingWhisper = true;
     setState(() {
       _modelReady = false;
       _status = 'Loading Whisper model…';
       _error = null;
     });
     try {
-      final descriptor = models.catalog[id];
-      final sizeMb = descriptor == null
-          ? ''
-          : ' (${(descriptor.sizeBytes / 1048576).round()} MB)';
-      if (downloadIfNeeded) {
-        setState(() => _status = 'Downloading Whisper model$sizeMb…');
-        _attachProgress(id);
-      }
       final model = await models.ensure(id);
       await _session?.dispose();
       final session = await TranscribeSession.open(model);
@@ -971,15 +984,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _fail('Model download was cancelled. Try the download again.');
     } catch (e) {
       _fail('Could not load the Whisper model. Check your connection and try again.\n$e');
+      } finally {
+      _loadingWhisper = false;
     }
   }
 
-  void _attachProgress(ModelId id) {
-    final progress = _models?.progressOf(id);
-    progress?.addListener(() {
-      if (mounted) {
-        setState(() => _downloadProgress[id.value] = progress.value.fraction);
+  void _watchWhisperDownloads() {
+    _whisperProgressTimer ??= Timer.periodic(const Duration(milliseconds: 400), (timer) {
+      if (!mounted || _whisperDownloads.isEmpty) {
+        timer.cancel();
+        _whisperProgressTimer = null;
+        return;
       }
+      setState(() {
+        for (final id in _whisperDownloads.keys) {
+          final progress = _models?.progressOf(id)?.value.fraction;
+          if (progress != null) _downloadProgress[id.value] = progress;
+        }
+      });
     });
   }
 
@@ -1021,14 +1043,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _onLanguageChanged(String? code) async {
-    if (code == null || code == _languageCode) return;
+    if (code == null || code == _languageCode || _loadingWhisper || _starting || _stopping || _recording || _replaying) return;
     // English-only models reject any hint other than 'en', so switch to the
     // multilingual model first when leaving English.
     if (code != 'en' && code != 'auto' && _isEnModel(_activeModelId)) {
       final other = _multilingualCounterpart(_activeModelId);
       if (other != null) {
         _snack('Switching to the multilingual model for this language…');
-        await _openSession(ModelId(other), downloadIfNeeded: true);
+        final id = ModelId(other);
+        if (_modelStatuses[id] == ModelStatus.installed) {
+          await _openSession(id);
+        } else {
+          await _downloadModel(id, select: true);
+        }
+        if (_activeModelId != other || !_modelReady) return;
       }
     }
     // Going to English: prefer the English-only model if it is already
@@ -1052,6 +1080,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     required bool background,
     bool fromBubble = false,
   }) async {
+    if (!_voiceEnabled || _starting || _stopping || _replaying || _recording || _loadingWhisper) return;
+    _starting = true;
+    var reserved = false;
+    try {
+      reserved = await _nativeBool('beginVoiceWork');
+      if (!reserved) {
+        await _syncBubbleState();
+        return;
+      }
+      if (!fromBubble) await _nativeChannel.invokeMethod('clearDictationTarget');
+      await _startReservedRecording(background: background);
+    } finally {
+      _starting = false;
+      if (reserved && !_recording) {
+        await _nativeChannel.invokeMethod('endVoiceWork');
+        await _nativeChannel.invokeMethod('clearDictationTarget');
+        await _syncBubbleState();
+      }
+      if (_stopAfterStart) {
+        _stopAfterStart = false;
+        if (_recording) await _stopRecording();
+      }
+    }
+  }
+
+  Future<void> _startReservedRecording({required bool background}) async {
+    _bubbleRecording = background;
     if (!_modelReady || _session == null) {
       _snack('Wait for the Whisper model to finish downloading first.');
       return;
@@ -1073,8 +1128,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     setState(() {
       _text = '';
       _interimText = '';
-      _lastLiveFragment = '';
-      _levelProb = 0;
+        _levelProb = 0;
       _hearing = false;
       _recording = true;
       _appState = _AppState.recording;
@@ -1130,8 +1184,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // 700 ms moveTaskToBack dance is deleted, not just commented out.)
   }
 
-  Future<void> _stopRecording({bool fromBubble = false}) async {
-    if (!_recording || _session == null) return;
+  Future<void> _stopRecording() async {
+    if (_starting) {
+      _stopAfterStart = true;
+      return;
+    }
+    if (_stopping || !_recording || _session == null) return;
+    _stopping = true;
+    _stopTimer();
     setState(() {
       _appState = _AppState.processing;
       _status = 'Processing…';
@@ -1139,42 +1199,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _setBubbleState('processing');
     _pushStateToNotification();
     try {
-      await _session!.stop(); // waits for the last sentence
-    } catch (e) {
-      _error = 'Transcription stopped with an error: $e';
-    }
-    await _finishRecordingFile();
-    await _endRecordingUi();
-    final pasted = await _deliverText(source: fromBubble ? 'bubble' : 'app');
-    // v6: VoiceType never came to the front on a bubble tap, so the target
-    // app never lost focus — and there is nothing to move back from. If
-    // the first paste missed (target app still regaining focus), retry
-    // twice on a timer, re-reading the foreground root fresh each time
-    // (see PasteAccessibilityService). No moveTaskToBack anywhere here.
-    var landed = pasted;
-    if (fromBubble && !landed && _lastDeliveredText.trim().isNotEmpty) {
-      await Future.delayed(const Duration(milliseconds: 800));
-      landed = await _attemptPaste(_lastDeliveredText);
-    }
-    if (fromBubble && !landed && _lastDeliveredText.trim().isNotEmpty) {
-      await Future.delayed(const Duration(milliseconds: 1200));
-      landed = await _attemptPaste(_lastDeliveredText);
-    }
-    // v6 (issue 3): after delivery, re-assert the bubble — if the overlay
-    // was dropped, updateNativeBubble re-adds it. The bubble service is
-    // NEVER stopped on stop-recording / delivery; it stops only when the
-    // user turns the bubble OFF or drags it to the X.
-    if (_bubbleEnabled) {
       try {
-        await _nativeChannel.invokeMethod('updateNativeBubble');
-      } catch (_) {}
+        await _session!.stop();
+      } catch (e) {
+        _error = 'Transcription stopped with an error: $e';
+      }
+      await _finishRecordingFile();
+      await _endRecordingUi();
+      await _deliverText(source: _bubbleRecording ? 'bubble' : 'app');
+      if (_bubbleEnabled) await _nativeChannel.invokeMethod('updateNativeBubble');
+    } finally {
+      _stopping = false;
+      await _nativeChannel.invokeMethod('endVoiceWork');
+      await _nativeChannel.invokeMethod('clearDictationTarget');
     }
   }
 
   /// Retry: re-send the last good text, or re-transcribe the saved WAV.
   Future<void> _retry() async {
     if (_lastDeliveredText.trim().isNotEmpty) {
-      await _deliverText(source: 'retry');
+      try {
+        await _nativeChannel.invokeMethod<void>('copyText', {'text': _lastDeliveredText});
+        _snack('The last transcript was copied.');
+      } catch (_) {
+        _snack('Open Saved transcripts to copy the last result.');
+      }
       return;
     }
     await _retryFromRecording();
@@ -1191,7 +1240,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _snack('Saved recording is missing or empty.');
       return;
     }
-    if (_recording || _replaying) return;
+    if (_recording || _replaying || _stopping || _starting) return;
+    if (!await _nativeBool('beginVoiceWork')) return;
     setState(() {
       _replaying = true;
       _appState = _AppState.processing;
@@ -1221,6 +1271,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } finally {
       _stopTimer();
       if (mounted) setState(() => _replaying = false);
+      await _nativeChannel.invokeMethod('endVoiceWork');
     }
   }
 
@@ -1254,7 +1305,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// v4: extracted so a bubble stop can retry it after moving back to the
   /// app the user was in (see _stopRecording).
   Future<bool> _attemptPaste(String text) async {
-    if (!_a11yEnabled) return false;
     try {
       final pasted =
           await _nativeChannel.invokeMethod<bool>(
@@ -1265,7 +1315,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (pasted && mounted) {
         setState(() {
           _appState = _AppState.ready;
-          _status = 'Pasted into the app ✓ — also copied';
+          _status = 'Pasted into the original field';
         });
         _snack('Pasted into the app you were using.');
       }
@@ -1283,7 +1333,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// v5: the text is SAVED to local storage FIRST (awaited), before paste
   /// and clipboard — see _saveTranscript. No path can lose a transcription.
   Future<bool> _deliverText({String source = 'app'}) async {
-    final text = _text.trim();
+    var text = _text.trim();
     if (text.isEmpty) {
       _setBubbleState('failed');
       if (mounted) {
@@ -1301,14 +1351,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       } catch (_) {}
       return false;
     }
-    _lastDeliveredText = text;
-    // v5: save FIRST — before paste and clipboard.
     await _saveTranscript(text, source: source, pasted: false);
-    try {
-      Clipboard.setData(ClipboardData(text: text)); // backup, always
-    } catch (_) {}
-    final pasted = await _attemptPaste(text);
-    if (pasted) await _markLastTranscriptPasted();
+    if (_proofreadVoice) {
+      try {
+        final corrected = await _nativeChannel.invokeMethod<String>('correctVoice', {'text': text});
+        if (corrected != null && corrected.isNotEmpty) text = corrected;
+      } catch (_) {}
+    }
+    _lastDeliveredText = text;
+    if (mounted) setState(() => _text = text);
+    final pasted = source == 'bubble' && await _attemptPaste(text);
+    if (pasted) {
+      await _markLastTranscriptPasted();
+    } else {
+      try {
+        await _nativeChannel.invokeMethod<void>('copyText', {'text': text});
+      } catch (_) {}
+    }
     if (mounted) {
       if (pasted) {
         _setBubbleState('idle');
@@ -1318,13 +1377,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         setState(() {
           _appState = _AppState.ready;
           _status =
-              'Copied — paste it yourself. (Turn on “Paste into other apps” below to paste automatically.)';
+              'Transcript saved. Paste from the clipboard or open Saved transcripts.';
         });
         _snack('Copied to the clipboard.');
         try {
           await _nativeChannel.invokeMethod('showNotification', {
             'title': 'VoiceType — transcription ready',
-            'body': text.length > 120 ? '${text.substring(0, 120)}…' : text,
+            'body': 'Open VoiceType to review your saved transcript.',
           });
         } catch (_) {}
       }
@@ -1410,24 +1469,51 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   // ---- models ------------------------------------------------------------
 
-  Future<void> _downloadModel(ModelId id) async {
+  Future<void> _downloadModel(ModelId id, {bool select = false}) async {
     if (_recording) {
       _snack('Stop recording first — downloading and transcribing at once is too much for the phone.');
       return;
     }
     final models = _models;
     if (models == null) return;
-    _attachProgress(id);
-    setState(() => _status = 'Downloading model…');
+    if (_whisperDownloads.containsKey(id)) return;
+    final cancel = CancelToken();
+    setState(() {
+      _whisperDownloads[id] = cancel;
+      _status = 'Downloading Whisper model…';
+    });
+    _watchWhisperDownloads();
     try {
-      await models.ensure(id);
-      if (id.value == _activeModelId) {
-        await _openSession(id); // reload so the fresh file is used
+      await models.ensure(id, cancel: cancel);
+      if ((select || !_modelReady) && !_recording && !_stopping && !_replaying) {
+        await _openSession(id);
+      } else if (mounted) {
+        setState(() => _status = 'Ready');
       }
-      if (mounted) setState(() => _status = 'Ready');
+    } on DownloadCancelledException {
+      if (mounted) setState(() => _status = 'Download cancelled');
     } catch (e) {
-      _snack('Download failed. Check your connection and try again.\n$e');
-      if (mounted) setState(() => _status = 'Ready');
+      _snack('Download failed. Check storage or your connection and try again.\n$e');
+      if (mounted) setState(() => _status = 'Whisper download failed');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _whisperDownloads.remove(id);
+          _downloadProgress.remove(id.value);
+        });
+      }
+    }
+  }
+
+  Future<void> _deleteWhisper(ModelDescriptor descriptor) async {
+    if (!await confirmAction(context, 'Delete Whisper model?',
+      'You can download this model again from Models.', 'Delete') || !mounted) {
+      return;
+    }
+    try {
+      await _models?.remove(descriptor.id);
+    } catch (_) {
+      _snack('Could not delete the model. Try again after the download finishes.');
     }
   }
 
@@ -1436,7 +1522,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _snack('Stop recording first.');
       return;
     }
-    if (id.value == _activeModelId) return;
+    if (id.value == _activeModelId && _modelReady) return;
+    if (_isEnModel(id.value) && _languageCode != 'en' && _languageCode != 'auto') {
+      _snack('Choose English or Auto-detect before using an English-only model.');
+      return;
+    }
     await _openSession(id);
   }
 
@@ -1480,7 +1570,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final hasText = _text.trim().isNotEmpty;
     final activeDescriptor = _models?.catalog[ModelId(_activeModelId)];
     return Scaffold(
-      appBar: AppBar(title: const Text('VoiceType')),
+      appBar: AppBar(
+        title: const Text('VoiceType'),
+        actions: [
+          PopupMenuButton<String>(
+            onSelected: (section) async {
+              if (section == 'Shortcuts') {
+                await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ShortcutPage()));
+                return;
+              }
+              final target = section == 'Models' ? _modelsSection.currentContext : _settingsSection.currentContext;
+              if (target != null) await Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 220));
+            },
+            itemBuilder: (_) => [
+              for (final section in ['Shortcuts', 'Models', 'Settings'])
+                PopupMenuItem(value: section, child: Text(section)),
+            ],
+          ),
+        ],
+      ),
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
@@ -1515,19 +1623,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               const SizedBox(height: 4),
               Text(_status, style: Theme.of(context).textTheme.bodyMedium),
               const SizedBox(height: 8),
-              if (!_modelReady) ...[
-                LinearProgressIndicator(
-                  value: _downloadProgress[_activeModelId],
+              if (!_modelReady)
+                TextButton(
+                  onPressed: () {
+                    final target = _modelsSection.currentContext;
+                    if (target != null) Scrollable.ensureVisible(target);
+                  },
+                  child: const Text('Open models'),
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  _downloadProgress[_activeModelId] == null
-                      ? 'Downloading Whisper model (once only)…'
-                      : 'Downloading Whisper model… ${(_downloadProgress[_activeModelId]! * 100).round()}%',
-                ),
-                const SizedBox(height: 8),
-                const Text('First run only — use Wi-Fi. After that it works fully offline.'),
-              ],
               if (_error != null) ...[
                 const SizedBox(height: 8),
                 Text(_error!, style: const TextStyle(color: Colors.red)),
@@ -1577,28 +1680,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 'OK',
                                 style: TextStyle(color: Colors.green),
                               )
-                            : Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (item.id == 'samsung')
-                                    TextButton(
-                                      onPressed: () async {
-                                        final prefs =
-                                            await SharedPreferences.getInstance();
-                                        await prefs.setBool(
-                                          'samsungSleepDone',
-                                          true,
-                                        );
-                                        await _refreshPermissions();
-                                      },
-                                      child: const Text("I've added it"),
-                                    ),
-                                  FilledButton(
-                                    onPressed: item.fix,
-                                    child: const Text('Fix'),
-                                  ),
-                                ],
+                            : FilledButton(
+                                onPressed: item.fix,
+                                child: const Text('Fix'),
                               ),
+                      ),
+                    ),
+                    ListTile(
+                      title: const Text('Samsung background settings'),
+                      subtitle: const Text('Optional. Add VoiceType to Never sleeping apps if the floating mic stops in the background.'),
+                      trailing: TextButton(
+                        onPressed: () => _nativeChannel.invokeMethod('openSamsungBatterySettings'),
+                        child: const Text('Open'),
                       ),
                     ),
                     Padding(
@@ -1808,23 +1901,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _snack('Copied');
                           },
                         ),
-                        IconButton(
-                          icon: const Icon(Icons.input),
-                          tooltip: 'Paste into the other app',
-                          onPressed: () async {
-                            final ok = await _attemptPaste(t.text);
-                            if (!ok) {
-                              try {
-                                await Clipboard.setData(
-                                  ClipboardData(text: t.text),
-                                );
-                              } catch (_) {}
-                              _snack(
-                                'Could not paste — copied to the clipboard instead.',
-                              );
-                            }
-                          },
-                        ),
                       ],
                     ),
                   ),
@@ -1836,7 +1912,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               Text('Paste into other apps', style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 4),
               const Text(
-                'Lets VoiceType type the text straight into WhatsApp or any text box. Without it, the text is copied to the clipboard instead.',
+                'VoiceType can insert dictation, expand shortcuts and proofread in supported fields. If dictation cannot be inserted, VoiceType saves it and tries to copy it.',
               ),
               const SizedBox(height: 8),
               Row(
@@ -1955,16 +2031,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
               // ---- Grammar cleanup (v3) ----
               Text(
-                'Grammar cleanup',
+                'Writing settings',
+                key: _settingsSection,
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               SwitchListTile(
-                title: const Text('Fix grammar (offline, instant)'),
+                title: const Text('Voice typing'),
+                value: _voiceEnabled,
+                onChanged: _recording || _starting || _stopping ? null : (value) async {
+                  setState(() => _voiceEnabled = value);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool('voiceEnabled', value);
+                },
+              ),
+              SwitchListTile(
+                title: const Text('AI proofread voice transcripts'),
+                subtitle: const Text('Uses the downloaded proofreading model. Keeps the original if correction fails.'),
+                value: _proofreadVoice,
+                onChanged: _recording || _starting || _stopping ? null : (value) async {
+                  setState(() => _proofreadVoice = value);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool('proofreadVoice', value);
+                },
+              ),
+              SwitchListTile(
+                title: const Text('Basic cleanup for dictation'),
                 subtitle: const Text(
-                  'Capital letters, “I”, spacing. No extra model, no network, no slowdown. Turn off if it ever changes a word you wanted.',
+                  'Fix capitalization and spacing without the proofreading model.',
                 ),
                 value: _grammarOn,
-                onChanged: (v) async {
+                onChanged: _proofreadVoice || _recording || _stopping ? null : (v) async {
                   setState(() => _grammarOn = v);
                   final prefs = await SharedPreferences.getInstance();
                   await prefs.setBool(_grammarPrefKey, v);
@@ -2040,12 +2136,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               const SizedBox(height: 24),
 
               // ---- Whisper model ----
-              Text('Whisper model', style: Theme.of(context).textTheme.titleMedium),
+              Text('Models', key: _modelsSection, style: Theme.of(context).textTheme.titleLarge),
+              const ProofreadingModelCard(),
+              const SizedBox(height: 16),
+              Text('Whisper models', style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 4),
               Text(
                 activeDescriptor == null
                     ? 'Loading…'
-                    : 'Using: ${activeDescriptor.displayName} · ${activeDescriptor.quant} (${_modelSize(activeDescriptor)})',
+                    : '${_modelReady ? 'Using' : 'Preferred'}: ${activeDescriptor.displayName} · ${activeDescriptor.quant} (${_modelSize(activeDescriptor)})',
               ),
               const SizedBox(height: 4),
               const Text(
@@ -2064,20 +2163,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   final status = _modelStatuses[id];
                   final progress = _downloadProgress[id.value];
                   final installed = status == ModelStatus.installed;
-                  final downloading = status == ModelStatus.downloading || progress != null && progress < 1;
+                  final cancel = _whisperDownloads[id];
+                  final downloading = cancel != null || status == ModelStatus.downloading;
                   Widget trailing;
-                  if (isActive) {
+                  if (isActive && _modelReady) {
                     trailing = const Chip(label: Text('Active'));
                   } else if (downloading) {
-                    trailing = Text(
-                      progress == null
-                          ? 'Downloading…'
-                          : '${(progress * 100).round()}%',
+                    trailing = TextButton(
+                      onPressed: cancel?.cancel,
+                      child: Text(progress == null ? 'Cancel' : '${(progress * 100).round()}% · Cancel'),
                     );
                   } else if (installed) {
-                    trailing = TextButton(
-                      onPressed: _recording ? null : () => _useModel(id),
-                      child: const Text('Use'),
+                    trailing = Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextButton(onPressed: _recording || _stopping ? null : () => _useModel(id), child: const Text('Use')),
+                        IconButton(
+                          tooltip: 'Delete model',
+                          onPressed: _recording || _stopping ? null : () => _deleteWhisper(d),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ],
                     );
                   } else {
                     trailing = TextButton(
@@ -2091,7 +2197,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     contentPadding: EdgeInsets.zero,
                     title: Text('${d.displayName} · ${d.quant}'),
                     subtitle: Text(
-                      '${_modelSize(d)} · ${_modelIsEn(d) ? 'English only' : 'Multilingual'}',
+                      '${_modelSize(d)} · ${_modelIsEn(d) ? 'English only' : 'Multilingual'}${id.value == _defaultModelId ? ' · Recommended' : ''}',
                     ),
                     trailing: trailing,
                   );
