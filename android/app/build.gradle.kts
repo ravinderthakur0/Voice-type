@@ -4,6 +4,16 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val nativeAbis = providers.gradleProperty("target-platform").orElse("android-arm64")
+    .get().split(",").mapNotNull {
+        when (it) {
+            "android-arm64" -> "arm64-v8a"
+            "android-x64" -> "x86_64"
+            else -> null
+        }
+    }
+require(nativeAbis.isNotEmpty()) { "VoiceType requires an ARM64 or x86_64 Android target." }
+
 android {
     namespace = "com.voicetype.voicetype"
     compileSdk = flutter.compileSdkVersion
@@ -26,6 +36,10 @@ android {
         applicationId = "com.voicetype.voicetype.v7"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
+        ndk { abiFilters.addAll(nativeAbis) }
+        externalNativeBuild {
+            cmake { abiFilters.addAll(nativeAbis) }
+        }
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION

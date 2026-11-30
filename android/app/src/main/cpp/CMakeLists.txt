@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.22)
 project(voicetype_local LANGUAGES C CXX)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# llama.cpp's unity compilation units consume substantial memory.
+set_property(GLOBAL PROPERTY JOB_POOLS voicetype_compile=3)
+set(CMAKE_JOB_POOL_COMPILE voicetype_compile)
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)

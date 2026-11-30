@@ -36,6 +36,7 @@ jobs:
           if [[ ! -x "$manager" ]]; then
             tools="$RUNNER_TEMP/android-command-line-tools.zip"
             curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$tools"
+            echo "7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee  $tools" | sha256sum -c
             unzip -q "$tools" -d "$RUNNER_TEMP/android-tools"
             manager="$RUNNER_TEMP/android-tools/cmdline-tools/bin/sdkmanager"
           fi
